@@ -1,0 +1,34 @@
+apiVersion: mariadb.fwz.ru/v1alpha1
+kind: MariaDBRestore
+metadata:
+  name: trade-restore-only
+  namespace: mariadb
+spec:
+  # Целевой MariaDB кластер
+  mariadb:
+    name: mariadb-replica
+    namespace: mariadb
+    database: trade
+    rootPasswordSecret:
+      name: mariadb-root
+      key: password
+
+  # S3 источник бэкапа
+  s3:
+    bucket: backup
+    endpoint: s3.home.fwz.ru
+    region: ru-1
+
+    # Использовать конкретный файл (не по дате)
+    useTodayBackup: false
+    fileName: "trade.20251002.gz"
+
+    # Credentials для S3
+    credentialsSecret:
+      name: s3-credentials
+
+    tls:
+      enabled: true
+
+  # Репликация отключена
+  # replication не указан, значит будет только восстановление

@@ -1,0 +1,86 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "mariadb-restore-operator.fullname" . }}-manager-role
+  labels:
+    {{- include "mariadb-restore-operator.labels" . | nindent 4 }}
+rules:
+# MariaDBRestore resources
+- apiGroups:
+  - mariadb.fwz.ru
+  resources:
+  - mariadbrestores
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - mariadb.fwz.ru
+  resources:
+  - mariadbrestores/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - mariadb.fwz.ru
+  resources:
+  - mariadbrestores/finalizers
+  verbs:
+  - update
+# Secrets for reading credentials
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+# Events for recording restore events
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+# Pods for exec into MariaDB
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/exec
+  verbs:
+  - create
+# PVCs for staging storage
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumeclaims
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
+# Services for MariaDB connection
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - get
+  - list
+  - watch

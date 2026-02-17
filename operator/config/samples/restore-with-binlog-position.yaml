@@ -1,0 +1,41 @@
+apiVersion: mariadb.fwz.ru/v1alpha1
+kind: MariaDBRestore
+metadata:
+  name: trade-restore-binlog
+  namespace: mariadb
+spec:
+  mariadb:
+    name: mariadb-replica
+    namespace: mariadb
+    database: trade
+    rootPasswordSecret:
+      name: mariadb-root
+      key: password
+
+  s3:
+    bucket: backup
+    endpoint: s3.home.fwz.ru
+    region: ru-1
+    useTodayBackup: true
+    backupPrefix: "trade."
+    credentialsSecret:
+      name: s3-credentials
+    tls:
+      enabled: true
+
+  # Репликация с использованием binlog position
+  replication:
+    enabled: true
+    master:
+      host: external-master.example.com
+      port: 3306
+      user: replication_user
+      passwordSecret:
+        name: replication-credentials
+        key: password
+
+    # Использовать binlog position вместо GTID
+    useGTID: false
+    binlogPosition:
+      file: "mysql-bin.000123"
+      position: 45678

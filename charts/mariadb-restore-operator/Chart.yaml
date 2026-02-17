@@ -1,0 +1,15 @@
+apiVersion: v2
+name: mariadb-restore-operator
+description: A Helm chart for MariaDB Restore Operator - Kubernetes operator for automated MariaDB database restoration from S3 backups
+type: application
+version: 0.3.2
+appVersion: "0.3.2"
+keywords:
+  - mariadb
+  - operator
+  - restore
+  - backup
+  - s3
+  - kubernetes
+maintainers:
+  - name: homelab

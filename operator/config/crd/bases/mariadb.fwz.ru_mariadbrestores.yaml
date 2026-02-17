@@ -1,0 +1,424 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.16.5
+  name: mariadbrestores.mariadb.fwz.ru
+spec:
+  group: mariadb.fwz.ru
+  names:
+    kind: MariaDBRestore
+    listKind: MariaDBRestoreList
+    plural: mariadbrestores
+    shortNames:
+    - mdbr
+    singular: mariadbrestore
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.restoreProgress.percentComplete
+      name: Progress
+      type: number
+    - jsonPath: .status.restoreAttempts
+      name: Attempts
+      type: integer
+    - jsonPath: .spec.mariadb.database
+      name: Database
+      type: string
+    - jsonPath: .spec.replication.enabled
+      name: Replication
+      type: boolean
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: MariaDBRestore is the Schema for the mariadbrestore API
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: MariaDBRestoreSpec defines the desired state of MariaDBRestore
+            properties:
+              mariadb:
+                description: MariaDB определяет целевой MariaDB кластер
+                properties:
+                  database:
+                    description: Database - имя базы данных для восстановления
+                    type: string
+                  name:
+                    description: Name - имя MariaDB ресурса или имя сервиса
+                    type: string
+                  namespace:
+                    description: Namespace - namespace где находится MariaDB
+                    type: string
+                  rootPasswordSecret:
+                    description: RootPasswordSecret - ссылка на секрет с root паролем
+                    properties:
+                      key:
+                        description: Key - ключ в секрете
+                        type: string
+                      name:
+                        description: Name - имя секрета
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                required:
+                - database
+                - name
+                - namespace
+                - rootPasswordSecret
+                type: object
+              replication:
+                description: Replication определяет настройки репликации (опционально)
+                properties:
+                  binlogPosition:
+                    description: BinlogPosition - позиция в binlog (только для UseGTID=false)
+                    properties:
+                      file:
+                        description: File - имя binlog файла
+                        type: string
+                      position:
+                        description: Position - позиция в binlog файле
+                        format: int64
+                        type: integer
+                    required:
+                    - file
+                    - position
+                    type: object
+                  enabled:
+                    description: Enabled - включить репликацию после восстановления
+                    type: boolean
+                  gtidAutoFallback:
+                    default: false
+                    description: |-
+                      GTIDAutoFallback - автоматически переключаться на current_pos если GTID из бэкапа
+                      не найдена на мастере (binlog удалены). ВНИМАНИЕ: создаст gap в данных между
+                      временем создания бэкапа и текущим моментом!
+                    type: boolean
+                  master:
+                    description: Master - настройки внешнего мастера
+                    properties:
+                      host:
+                        description: Host - хост мастера
+                        type: string
+                      passwordSecret:
+                        description: PasswordSecret - ссылка на секрет с паролем
+                        properties:
+                          key:
+                            description: Key - ключ в секрете
+                            type: string
+                          name:
+                            description: Name - имя секрета
+                            type: string
+                        required:
+                        - key
+                        - name
+                        type: object
+                      port:
+                        default: 3306
+                        description: Port - порт мастера
+                        format: int32
+                        type: integer
+                      ssl:
+                        default: false
+                        description: SSL - использовать SSL для подключения к мастеру
+                        type: boolean
+                      sslSkipVerify:
+                        default: false
+                        description: SSLSkipVerify - пропустить проверку SSL сертификата
+                          (не рекомендуется)
+                        type: boolean
+                      user:
+                        description: User - пользователь для репликации
+                        type: string
+                    required:
+                    - host
+                    - passwordSecret
+                    - user
+                    type: object
+                  useGTID:
+                    default: true
+                    description: UseGTID - использовать GTID для репликации (рекомендуется)
+                    type: boolean
+                required:
+                - enabled
+                - master
+                type: object
+              s3:
+                description: S3 определяет источник бэкапа в S3
+                properties:
+                  backupPrefix:
+                    description: |-
+                      BackupPrefix - префикс имени файла бэкапа (используется с UseTodayBackup=true)
+                      Например: "trade." -> "trade.20251029.gz"
+                    type: string
+                  bucket:
+                    description: Bucket - имя S3 bucket
+                    type: string
+                  credentialsSecret:
+                    description: |-
+                      CredentialsSecret - ссылка на секрет с S3 credentials
+                      Секрет должен содержать ключи: access-key-id и secret-access-key
+                    properties:
+                      name:
+                        description: Name - имя секрета
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  endpoint:
+                    description: 'Endpoint - S3 endpoint (например: s3.amazonaws.com
+                      или s3.home.fwz.ru)'
+                    type: string
+                  fileName:
+                    description: FileName - конкретное имя файла (используется если
+                      UseTodayBackup=false)
+                    type: string
+                  region:
+                    description: Region - S3 region
+                    type: string
+                  tls:
+                    description: TLS - настройки TLS для S3
+                    properties:
+                      enabled:
+                        default: true
+                        description: Enabled - включить TLS
+                        type: boolean
+                      insecureSkipVerify:
+                        description: InsecureSkipVerify - пропустить проверку сертификата
+                          (не рекомендуется)
+                        type: boolean
+                    type: object
+                  useTodayBackup:
+                    default: true
+                    description: |-
+                      UseTodayBackup - использовать бэкап за сегодняшний день
+                      Если true, имя файла формируется как BackupPrefix + YYYYMMDD + .gz
+                    type: boolean
+                required:
+                - bucket
+                - credentialsSecret
+                - endpoint
+                - region
+                type: object
+              stagingStorage:
+                description: StagingStorage определяет временное хранилище для больших
+                  дампов
+                properties:
+                  size:
+                    default: 15Gi
+                    description: Size - размер временного хранилища
+                    type: string
+                  storageClassName:
+                    description: StorageClassName - имя StorageClass
+                    type: string
+                type: object
+            required:
+            - mariadb
+            - s3
+            type: object
+          status:
+            description: MariaDBRestoreStatus defines the observed state of MariaDBRestore
+            properties:
+              backupFile:
+                description: BackupFile - имя скачанного файла бэкапа
+                type: string
+              backupFilePath:
+                description: BackupFilePath - локальный путь к скачанному файлу
+                type: string
+              backupMetadata:
+                description: |-
+                  BackupMetadata - метаданные из бэкапа для настройки репликации
+                  Включает GTID позицию и binlog позицию
+                properties:
+                  binlogFile:
+                    description: BinlogFile - имя binlog файла из бэкапа
+                    type: string
+                  binlogPosition:
+                    description: BinlogPosition - позиция в binlog файле из бэкапа
+                    format: int64
+                    type: integer
+                  gtidSlavePos:
+                    description: GTIDSlavePos - GTID позиция из бэкапа
+                    type: string
+                  hasBinlog:
+                    description: HasBinlog - флаг наличия binlog информации
+                    type: boolean
+                  hasGTID:
+                    description: HasGTID - флаг наличия GTID информации
+                    type: boolean
+                type: object
+              backupSize:
+                description: BackupSize - размер бэкапа
+                type: string
+              completedAt:
+                description: |-
+                  CompletedAt - время успешного завершения восстановления
+                  Используется для защиты от повторного восстановления
+                format: date-time
+                type: string
+              conditions:
+                description: Conditions - список условий
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              message:
+                description: Message - человекочитаемое сообщение
+                type: string
+              phase:
+                description: Phase - текущая фаза процесса
+                enum:
+                - Pending
+                - Downloading
+                - Restoring
+                - ConfiguringReplication
+                - Ready
+                - Failed
+                type: string
+              replicationStatus:
+                description: ReplicationStatus - статус репликации
+                properties:
+                  ioRunning:
+                    description: IORunning - статус IO потока репликации
+                    type: boolean
+                  lastError:
+                    description: LastError - последняя ошибка репликации
+                    type: string
+                  secondsBehindMaster:
+                    description: SecondsBehindMaster - задержка репликации в секундах
+                    format: int64
+                    type: integer
+                  sqlRunning:
+                    description: SQLRunning - статус SQL потока репликации
+                    type: boolean
+                type: object
+              restoreAttempts:
+                description: |-
+                  RestoreAttempts - количество попыток восстановления
+                  Увеличивается при каждой новой попытке после сбоя
+                format: int32
+                type: integer
+              restoreCompletionTime:
+                description: RestoreCompletionTime - время завершения восстановления
+                format: date-time
+                type: string
+              restoreProgress:
+                description: RestoreProgress - информация о прогрессе восстановления
+                properties:
+                  currentOperation:
+                    description: CurrentOperation - текущая операция (CREATE TABLE,
+                      INSERT, etc)
+                    type: string
+                  estimatedTimeRemaining:
+                    description: EstimatedTimeRemaining - примерное оставшееся время
+                      в секундах
+                    format: int64
+                    type: integer
+                  lastUpdateTime:
+                    description: LastUpdateTime - время последнего обновления прогресса
+                    format: date-time
+                    type: string
+                  linesPerSecond:
+                    description: LinesPerSecond - скорость восстановления в строках
+                      в секунду
+                    type: number
+                  percentComplete:
+                    description: PercentComplete - процент завершения (0-100)
+                    type: number
+                  processedLines:
+                    description: ProcessedLines - количество обработанных строк SQL
+                    format: int64
+                    type: integer
+                  totalLines:
+                    description: TotalLines - общее количество строк (если известно)
+                    format: int64
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: RestoreProgressStatus is valid
+                  rule: "true"
+              restoreStartTime:
+                description: RestoreStartTime - время начала восстановления
+                format: date-time
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

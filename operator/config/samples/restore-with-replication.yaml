@@ -1,0 +1,54 @@
+apiVersion: mariadb.fwz.ru/v1alpha1
+kind: MariaDBRestore
+metadata:
+  name: trade-restore
+  namespace: mariadb
+spec:
+  # Целевой MariaDB кластер
+  mariadb:
+    name: mariadb-replica
+    namespace: mariadb
+    database: trade
+    rootPasswordSecret:
+      name: mariadb-root
+      key: password
+
+  # S3 источник бэкапа
+  s3:
+    bucket: backup
+    endpoint: s3.home.fwz.ru
+    region: ru-1
+
+    # Использовать бэкап за сегодняшний день
+    useTodayBackup: true
+    backupPrefix: "trade."
+
+    # Credentials для S3
+    credentialsSecret:
+      name: s3-credentials
+
+    # TLS настройки
+    tls:
+      enabled: true
+      insecureSkipVerify: false
+
+  # Настройка репликации
+  replication:
+    enabled: true
+
+    # Параметры внешнего мастера
+    master:
+      host: 192.168.1.100
+      port: 3306
+      user: replication_user
+      passwordSecret:
+        name: replication-credentials
+        key: password
+
+    # Использовать GTID (рекомендуется)
+    useGTID: true
+
+  # Staging storage для больших дампов
+  stagingStorage:
+    size: 20Gi
+    storageClassName: longhorn-pg

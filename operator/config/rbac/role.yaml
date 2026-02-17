@@ -1,0 +1,47 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - mariadb.fwz.ru
+  resources:
+  - mariadbrestore
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - mariadb.fwz.ru
+  resources:
+  - mariadbrestore/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - mariadb.fwz.ru
+  resources:
+  - mariadbrestore/status
+  verbs:
+  - get
+  - patch
+  - update

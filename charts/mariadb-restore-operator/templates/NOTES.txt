@@ -1,0 +1,40 @@
+MariaDB Restore Operator has been installed.
+
+1. The operator is now watching for MariaDBRestore resources in all namespaces.
+
+2. To create a restore, apply a MariaDBRestore resource:
+
+   kubectl apply -f - <<EOF
+   apiVersion: mariadb.fwz.ru/v1alpha1
+   kind: MariaDBRestore
+   metadata:
+     name: my-restore
+     namespace: default
+   spec:
+     mariadb:
+       name: my-mariadb
+       namespace: default
+       database: mydb
+       rootPasswordSecret:
+         name: mariadb-root-password
+         key: password
+     s3:
+       endpoint: s3.home.fwz.ru
+       bucket: backups
+       region: us-east-1
+       credentialsSecret:
+         name: s3-credentials
+       useTodayBackup: true
+       backupPrefix: "mydb."
+   EOF
+
+3. Monitor the restore progress:
+
+   kubectl get mariadbrestores -w
+   kubectl describe mariadbrestore my-restore
+
+4. Check operator logs:
+
+   kubectl logs -n {{ .Release.Namespace }} -l control-plane=controller-manager -f
+
+For more information, see the documentation.

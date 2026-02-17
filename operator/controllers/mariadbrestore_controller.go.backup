@@ -1,0 +1,833 @@
+package controllers
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	mariadbv1alpha1 "github.com/spa-skyson/mariadb-restore-operator/api/v1alpha1"
+	"github.com/spa-skyson/mariadb-restore-operator/pkg/mariadb"
+	"github.com/spa-skyson/mariadb-restore-operator/pkg/s3"
+)
+
+const (
+	// DefaultStagingPath путь для временных файлов
+	DefaultStagingPath = "/tmp/mariadb-restore"
+
+	// DefaultWaitTimeout таймаут ожидания готовности MariaDB
+	DefaultWaitTimeout = 5 * time.Minute
+
+	// MaxRestoreAttempts максимальное количество попыток восстановления
+	MaxRestoreAttempts = 3
+)
+
+// MariaDBRestoreReconciler reconciles a MariaDBRestore object
+type MariaDBRestoreReconciler struct {
+	client.Client
+	Scheme *runtime.Scheme
+	// statusMutex защищает от конкурентных обновлений статуса
+	statusMutex sync.Mutex
+
+	// Компоненты для разделения ответственности
+	backupDownloader        *BackupDownloader
+	databaseRestorer        *DatabaseRestorer
+	replicationConfigurator *ReplicationConfigurator
+	statusUpdater           *StatusUpdater
+}
+
+// +kubebuilder:rbac:groups=mariadb.fwz.ru,resources=mariadbrestore,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=mariadb.fwz.ru,resources=mariadbrestore/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=mariadb.fwz.ru,resources=mariadbrestore/finalizers,verbs=update
+// +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
+
+// Reconcile - основная reconcile логика
+func (r *MariaDBRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+
+	// Получаем MariaDBRestore ресурс
+	restore := &mariadbv1alpha1.MariaDBRestore{}
+	if err := r.Get(ctx, req.NamespacedName, restore); err != nil {
+		if errors.IsNotFound(err) {
+			logger.Info("MariaDBRestore resource not found. Ignoring since object must be deleted")
+			return ctrl.Result{}, nil
+		}
+		logger.Error(err, "Failed to get MariaDBRestore")
+		return ctrl.Result{}, err
+	}
+
+	// Если уже завершено успешно, ничего не делаем
+	// Дополнительная защита: проверяем CompletedAt
+	if restore.Status.Phase == mariadbv1alpha1.RestorePhaseReady && restore.Status.CompletedAt != nil {
+		logger.Info("Restore already completed successfully",
+			"backupFile", restore.Status.BackupFile,
+			"completedAt", restore.Status.CompletedAt.Format(time.RFC3339))
+		return ctrl.Result{}, nil
+	}
+
+	// Если произошла ошибка, не пытаемся повторять автоматически
+	if restore.Status.Phase == mariadbv1alpha1.RestorePhaseFailed {
+		logger.Info("Restore failed, manual intervention required")
+		return ctrl.Result{}, nil
+	}
+
+	// Инициализируем статус если это первый запуск
+	if restore.Status.Phase == "" {
+		restore.Status.Phase = mariadbv1alpha1.RestorePhasePending
+		restore.Status.RestoreStartTime = &metav1.Time{Time: time.Now()}
+		if err := r.Status().Update(ctx, restore); err != nil {
+			logger.Error(err, "Failed to update status to Pending")
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{Requeue: true}, nil
+	}
+
+	// Выполняем соответствующие действия в зависимости от фазы
+	switch restore.Status.Phase {
+	case mariadbv1alpha1.RestorePhasePending:
+		return r.handlePending(ctx, restore)
+	case mariadbv1alpha1.RestorePhaseDownloading:
+		return r.handleDownloading(ctx, restore)
+	case mariadbv1alpha1.RestorePhaseRestoring:
+		return r.handleRestoring(ctx, restore)
+	case mariadbv1alpha1.RestorePhaseConfiguringReplication:
+		return r.handleConfiguringReplication(ctx, restore)
+	}
+
+	return ctrl.Result{}, nil
+}
+
+// handlePending - обработка фазы Pending
+func (r *MariaDBRestoreReconciler) handlePending(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	logger.Info("Starting restore process")
+
+	// Валидация конфигурации
+	if err := r.validateConfig(ctx, restore); err != nil {
+		return r.statusUpdater.UpdateToFailed(ctx, restore, fmt.Sprintf("Configuration validation failed: %v", err))
+	}
+
+	// Переходим к скачиванию
+	restore.Status.Phase = mariadbv1alpha1.RestorePhaseDownloading
+	restore.Status.Message = "Starting backup download from S3"
+
+	if err := r.Status().Update(ctx, restore); err != nil {
+		logger.Error(err, "Failed to update status to Downloading")
+		return ctrl.Result{}, err
+	}
+
+	return ctrl.Result{Requeue: true}, nil
+}
+
+// handleDownloading - обработка фазы скачивания
+func (r *MariaDBRestoreReconciler) handleDownloading(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	logger.Info("Downloading backup from S3")
+
+	// Используем BackupDownloader компонент
+	fileName, filePath, fileSize, err := r.backupDownloader.Download(ctx, restore)
+	if err != nil {
+		return r.statusUpdater.UpdateToFailed(ctx, restore, fmt.Sprintf("Failed to download backup: %v", err))
+	}
+
+	restore.Status.BackupFile = fileName
+	restore.Status.BackupFilePath = filePath
+	restore.Status.BackupSize = s3.FormatBytes(fileSize)
+	restore.Status.Phase = mariadbv1alpha1.RestorePhaseRestoring
+	restore.Status.Message = fmt.Sprintf("Backup downloaded: %s (%s)", fileName, s3.FormatBytes(fileSize))
+
+	logger.Info("Backup downloaded successfully",
+		"file", fileName,
+		"size", s3.FormatBytes(fileSize),
+		"path", filePath)
+
+	if err := r.Status().Update(ctx, restore); err != nil {
+		logger.Error(err, "Failed to update status to Restoring")
+		return ctrl.Result{}, err
+	}
+
+	return ctrl.Result{Requeue: true}, nil
+}
+
+// handleRestoring - обработка фазы восстановления
+func (r *MariaDBRestoreReconciler) handleRestoring(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	logger.Info("Restoring database")
+
+	// Проверяем существование файла бэкапа
+	// Если под оператора перезапустился, временные файлы могли быть потеряны
+	dumpPath := restore.Status.BackupFilePath
+	if dumpPath != "" {
+		if _, err := os.Stat(dumpPath); os.IsNotExist(err) {
+			// Увеличиваем счетчик попыток
+			restore.Status.RestoreAttempts++
+
+			logger.Info("Backup file lost (pod restart?), database might be partially restored",
+				"path", dumpPath,
+				"backupFile", restore.Status.BackupFile,
+				"database", restore.Spec.MariaDB.Database,
+				"attempt", restore.Status.RestoreAttempts,
+				"maxAttempts", MaxRestoreAttempts)
+
+			// Проверяем количество попыток
+			if restore.Status.RestoreAttempts > MaxRestoreAttempts {
+				return r.statusUpdater.UpdateToFailed(ctx, restore,
+					fmt.Sprintf("Exceeded maximum restore attempts (%d). Manual intervention required. "+
+						"Possible issues: pod restarts, insufficient resources, or corrupted backup.",
+						MaxRestoreAttempts))
+			}
+
+			// Используем DatabaseRestorer для очистки
+			if err := r.databaseRestorer.CleanupPartialRestore(ctx, restore); err != nil {
+				logger.Error(err, "Failed to cleanup partial restore, continuing anyway")
+			}
+
+			// Возвращаемся к фазе скачивания
+			restore.Status.Phase = mariadbv1alpha1.RestorePhaseDownloading
+			restore.Status.Message = fmt.Sprintf("Backup file lost after pod restart (attempt %d/%d), cleaned partial restore, re-downloading",
+				restore.Status.RestoreAttempts, MaxRestoreAttempts)
+			restore.Status.BackupFilePath = ""
+
+			if err := r.Status().Update(ctx, restore); err != nil {
+				logger.Error(err, "Failed to update status back to Downloading")
+				return ctrl.Result{}, err
+			}
+
+			return ctrl.Result{Requeue: true}, nil
+		}
+	}
+
+	// Используем DatabaseRestorer компонент
+	if err := r.databaseRestorer.Restore(ctx, restore); err != nil {
+		return r.statusUpdater.UpdateToFailed(ctx, restore, fmt.Sprintf("Failed to restore database: %v", err))
+	}
+
+	// Защищаем финальное обновление статуса mutex'ом
+	r.statusMutex.Lock()
+	defer r.statusMutex.Unlock()
+
+	// Получаем свежую версию объекта для финального обновления
+	current := &mariadbv1alpha1.MariaDBRestore{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(restore), current); err != nil {
+		logger.Error(err, "Failed to get current restore for final status update")
+		return ctrl.Result{}, err
+	}
+
+	// Если репликация включена, переходим к её настройке
+	if current.Spec.Replication != nil && current.Spec.Replication.Enabled {
+		current.Status.Phase = mariadbv1alpha1.RestorePhaseConfiguringReplication
+		current.Status.Message = "Database restored, configuring replication"
+	} else {
+		now := metav1.Now()
+		current.Status.Phase = mariadbv1alpha1.RestorePhaseReady
+		current.Status.RestoreCompletionTime = &now
+		current.Status.CompletedAt = &now
+		current.Status.Message = "Database restored successfully"
+	}
+
+	logger.Info("Database restored successfully", "database", current.Spec.MariaDB.Database)
+
+	if err := r.Status().Update(ctx, current); err != nil {
+		logger.Error(err, "Failed to update status")
+		return ctrl.Result{}, err
+	}
+
+	return ctrl.Result{Requeue: true}, nil
+}
+
+// handleConfiguringReplication - обработка фазы настройки репликации
+func (r *MariaDBRestoreReconciler) handleConfiguringReplication(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	logger.Info("Configuring replication")
+
+	// Используем ReplicationConfigurator компонент
+	replStatus, err := r.replicationConfigurator.Configure(ctx, restore)
+	if err != nil {
+		return r.statusUpdater.UpdateToFailed(ctx, restore, fmt.Sprintf("Failed to configure replication: %v", err))
+	}
+
+	logger.Info("Replication configured successfully",
+		"ioRunning", replStatus.IORunning,
+		"sqlRunning", replStatus.SQLRunning)
+
+	// Используем StatusUpdater для финального обновления
+	if err := r.statusUpdater.MarkCompleted(ctx, restore, replStatus); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	return ctrl.Result{}, nil
+}
+
+// validateConfig - валидация конфигурации
+func (r *MariaDBRestoreReconciler) validateConfig(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) error {
+	// Проверка доступности S3 credentials
+	if _, _, err := r.getS3Credentials(ctx, restore); err != nil {
+		return fmt.Errorf("failed to get S3 credentials: %w", err)
+	}
+
+	// Проверка доступности MariaDB root password
+	if _, err := r.getMariaDBPassword(ctx, restore); err != nil {
+		return fmt.Errorf("failed to get MariaDB password: %w", err)
+	}
+
+	// Проверка параметров репликации если включена
+	if restore.Spec.Replication != nil && restore.Spec.Replication.Enabled {
+		if _, err := r.getReplicationPassword(ctx, restore); err != nil {
+			return fmt.Errorf("failed to get replication password: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// Helper methods for accessing secrets
+
+// getS3Credentials - получение S3 credentials из секрета
+func (r *MariaDBRestoreReconciler) getS3Credentials(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) (string, string, error) {
+	logger := log.FromContext(ctx)
+
+	// Получаем S3 credentials из секрета
+	accessKey, secretKey, err := r.getS3Credentials(ctx, restore)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("failed to get S3 credentials: %w", err)
+	}
+
+	// Создаем S3 клиент
+	s3Config := &s3.Config{
+		Endpoint:           restore.Spec.S3.Endpoint,
+		Region:             restore.Spec.S3.Region,
+		AccessKeyID:        accessKey,
+		SecretAccessKey:    secretKey,
+		UseSSL:             restore.Spec.S3.TLS != nil && restore.Spec.S3.TLS.Enabled,
+		InsecureSkipVerify: restore.Spec.S3.TLS != nil && restore.Spec.S3.TLS.InsecureSkipVerify,
+	}
+
+	s3Client, err := s3.NewClient(ctx, s3Config)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("failed to create S3 client: %w", err)
+	}
+
+	// Создаем downloader
+	downloader := s3.NewDownloader(s3Client)
+
+	// Формируем спецификацию файла
+	spec := &s3.BackupFileSpec{
+		Prefix:       restore.Spec.S3.BackupPrefix,
+		UseTodayDate: restore.Spec.S3.UseTodayBackup,
+		Extension:    ".gz",
+	}
+
+	// Если не используем сегодняшнюю дату и указан fileName
+	if !restore.Spec.S3.UseTodayBackup && restore.Spec.S3.FileName != "" {
+		// Используем прямое скачивание по имени файла
+		fileInfo, err := s3Client.HeadObject(ctx, restore.Spec.S3.Bucket, restore.Spec.S3.FileName)
+		if err != nil {
+			return "", "", 0, fmt.Errorf("failed to get backup file info: %w", err)
+		}
+
+		// Создаем staging директорию
+		stagingDir := filepath.Join(DefaultStagingPath, restore.Namespace, restore.Name)
+		if err := os.MkdirAll(stagingDir, 0755); err != nil {
+			return "", "", 0, fmt.Errorf("failed to create staging directory: %w", err)
+		}
+
+		destPath := filepath.Join(stagingDir, filepath.Base(restore.Spec.S3.FileName))
+
+		opts := &s3.DownloadOptions{
+			Bucket:          restore.Spec.S3.Bucket,
+			Key:             restore.Spec.S3.FileName,
+			DestinationPath: destPath,
+		}
+
+		if err := downloader.Download(ctx, opts); err != nil {
+			return "", "", 0, fmt.Errorf("failed to download backup: %w", err)
+		}
+
+		logger.Info("Backup downloaded",
+			"file", fileInfo.Key,
+			"size", s3.FormatBytes(fileInfo.Size))
+
+		return fileInfo.Key, destPath, fileInfo.Size, nil
+	}
+
+	// Скачиваем по спецификации (с автоматической датой)
+	stagingDir := filepath.Join(DefaultStagingPath, restore.Namespace, restore.Name)
+	if err := os.MkdirAll(stagingDir, 0755); err != nil {
+		return "", "", 0, fmt.Errorf("failed to create staging directory: %w", err)
+	}
+
+	destPath := filepath.Join(stagingDir, "backup.sql.gz")
+
+	fileInfo, err := downloader.DownloadBackup(ctx, restore.Spec.S3.Bucket, spec, destPath)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("failed to download backup: %w", err)
+	}
+
+	logger.Info("Backup downloaded",
+		"file", fileInfo.Key,
+		"size", s3.FormatBytes(fileInfo.Size))
+
+	return fileInfo.Key, destPath, fileInfo.Size, nil
+}
+
+// restoreDatabase - восстановление базы данных
+func (r *MariaDBRestoreReconciler) restoreDatabase(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) error {
+	logger := log.FromContext(ctx)
+
+	// Получаем пароль MariaDB из секрета
+	password, err := r.getMariaDBPassword(ctx, restore)
+	if err != nil {
+		return fmt.Errorf("failed to get MariaDB password: %w", err)
+	}
+
+	// Формируем хост MariaDB
+	mariadbHost := fmt.Sprintf("%s.%s.svc.cluster.local",
+		restore.Spec.MariaDB.Name,
+		restore.Spec.MariaDB.Namespace)
+
+	// Создаем MariaDB клиент
+	mariadbConfig := &mariadb.Config{
+		Host:     mariadbHost,
+		Port:     3306,
+		User:     "root",
+		Password: password,
+	}
+
+	mariadbClient, err := mariadb.NewClient(mariadbConfig)
+	if err != nil {
+		return fmt.Errorf("failed to create MariaDB client: %w", err)
+	}
+	defer mariadbClient.Close()
+
+	// Ждем готовности MariaDB
+	logger.Info("Waiting for MariaDB to be ready", "host", mariadbHost)
+	if err := mariadbClient.WaitForReady(ctx, DefaultWaitTimeout); err != nil {
+		return fmt.Errorf("MariaDB is not ready: %w", err)
+	}
+
+	// Получаем путь к дампу из статуса (был сохранен в handleDownloading)
+	dumpPath := restore.Status.BackupFilePath
+	if dumpPath == "" {
+		return fmt.Errorf("backup file path not found in status, backup might not be downloaded yet")
+	}
+
+	// Создаем restorer
+	restorer := mariadb.NewRestorer(mariadbClient)
+
+	// Включаем отслеживание прогресса
+	progressChan := restorer.EnableProgress()
+
+	// Восстанавливаем базу данных
+	logger.Info("Starting database restore",
+		"database", restore.Spec.MariaDB.Database,
+		"dumpPath", dumpPath)
+
+	restoreOpts := &mariadb.RestoreOptions{
+		Database:                  restore.Spec.MariaDB.Database,
+		DumpFilePath:              dumpPath,
+		CreateDatabaseIfNotExists: true,
+		DropDatabaseIfExists:      false,
+		SkipGlobalStatements:      true,
+		DisableStrictMode:         true, // Отключаем strict mode для совместимости со старыми дампами
+	}
+
+	// Запускаем горутину для обновления прогресса
+	progressDone := make(chan struct{})
+	progressCtx, progressCancel := context.WithCancel(ctx)
+	defer progressCancel() // Гарантируем очистку
+
+	go func() {
+		defer close(progressDone)
+		ticker := time.NewTicker(1 * time.Minute) // Обновляем статус раз в минуту
+		defer ticker.Stop()
+
+		var lastProgress mariadb.RestoreProgress
+		for {
+			select {
+			case progress, ok := <-progressChan:
+				if !ok {
+					// Канал закрыт, восстановление завершено
+					logger.V(1).Info("Progress channel closed, stopping progress updates")
+					return
+				}
+				lastProgress = progress
+
+			case <-ticker.C:
+				// Обновляем статус с последним известным прогрессом
+				if lastProgress.ProcessedLines > 0 {
+					logger.V(1).Info("Updating restore progress",
+						"lines", lastProgress.ProcessedLines,
+						"operation", lastProgress.CurrentOperation)
+					r.updateRestoreProgress(progressCtx, restore, &lastProgress)
+				}
+
+			case <-progressCtx.Done():
+				logger.V(1).Info("Progress context cancelled, stopping progress updates")
+				return
+			}
+		}
+	}()
+
+	// Восстанавливаем базу данных с отслеживанием прогресса
+	restoreErr := restorer.Restore(ctx, restoreOpts)
+
+	// Отменяем контекст прогресса и ждем завершения горутины
+	progressCancel()
+	<-progressDone
+
+	// Проверяем ошибку восстановления
+	if restoreErr != nil {
+		return fmt.Errorf("failed to restore database: %w", restoreErr)
+	}
+
+	// Проверяем результат
+	dbInfo, err := mariadbClient.GetDatabaseInfo(ctx, restore.Spec.MariaDB.Database)
+	if err != nil {
+		return fmt.Errorf("failed to get database info after restore: %w", err)
+	}
+
+	logger.Info("Database restored successfully",
+		"database", dbInfo.Name,
+		"tables", dbInfo.TableCount,
+		"size", mariadb.FormatBytes(dbInfo.Size))
+
+	// Очищаем временные файлы
+	stagingDir := filepath.Join(DefaultStagingPath, restore.Namespace, restore.Name)
+	if err := os.RemoveAll(stagingDir); err != nil {
+		logger.Error(err, "Failed to cleanup staging directory", "path", stagingDir)
+	}
+
+	return nil
+}
+
+// updateRestoreProgress - обновляет статус с информацией о прогрессе восстановления
+// Использует retry для обработки конфликтов и mutex для защиты от конкурентных обновлений
+func (r *MariaDBRestoreReconciler) updateRestoreProgress(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore, progress *mariadb.RestoreProgress) {
+	logger := log.FromContext(ctx)
+
+	// Защита от конкурентных обновлений
+	r.statusMutex.Lock()
+	defer r.statusMutex.Unlock()
+
+	// Retry при конфликтах
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		// Получаем свежую версию объекта
+		current := &mariadbv1alpha1.MariaDBRestore{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(restore), current); err != nil {
+			return err
+		}
+
+		// Проверяем, что восстановление всё ещё в процессе
+		// Если уже завершено (Ready/Failed), не обновляем прогресс
+		if current.Status.Phase != mariadbv1alpha1.RestorePhaseRestoring {
+			logger.V(1).Info("Restore not in Restoring phase, skipping progress update", "phase", current.Status.Phase)
+			return nil
+		}
+
+		// Рассчитываем метрики прогресса
+		var etaSeconds int64
+		var percentComplete float64
+
+		if progress.LinesPerSecond > 0 {
+			elapsed := time.Since(progress.StartTime).Seconds()
+			if elapsed > 60 {
+				// Примерная оценка оставшегося времени
+				etaSeconds = int64(elapsed * 0.2)
+			}
+		}
+
+		// Оценка процента выполнения
+		if progress.Percentage > 0 {
+			percentComplete = progress.Percentage
+		} else {
+			// Эмпирическая оценка на основе текущей операции
+			switch progress.CurrentOperation {
+			case "CREATE TABLE", "CREATE DATABASE":
+				percentComplete = 10.0
+			case "INSERT":
+				if progress.ProcessedLines > 50000 {
+					percentComplete = 70.0
+				} else if progress.ProcessedLines > 10000 {
+					percentComplete = 50.0
+				} else {
+					percentComplete = 30.0
+				}
+			case "CREATE INDEX", "ALTER TABLE":
+				percentComplete = 85.0
+			default:
+				percentComplete = 5.0
+			}
+		}
+
+		// Округляем для читаемости
+		percentComplete = math.Round(percentComplete*10) / 10
+
+		// Обновляем прогресс
+		now := metav1.Now()
+		current.Status.RestoreProgress = &mariadbv1alpha1.RestoreProgressStatus{
+			ProcessedLines:         progress.ProcessedLines,
+			PercentComplete:        percentComplete,
+			CurrentOperation:       progress.CurrentOperation,
+			LinesPerSecond:         progress.LinesPerSecond,
+			EstimatedTimeRemaining: etaSeconds,
+			LastUpdateTime:         &now,
+		}
+
+		// Обновляем сообщение
+		current.Status.Message = fmt.Sprintf("Restoring: %.1f%% complete, %d lines processed (%.0f lines/sec), operation: %s",
+			percentComplete,
+			progress.ProcessedLines,
+			progress.LinesPerSecond,
+			progress.CurrentOperation)
+
+		if etaSeconds > 0 {
+			etaMinutes := etaSeconds / 60
+			current.Status.Message += fmt.Sprintf(", ETA: ~%d min", etaMinutes)
+		}
+
+		// Обновляем статус
+		return r.Status().Update(ctx, current)
+	})
+
+	// Логируем ошибки только на уровне DEBUG - конфликты ожидаемы при частых обновлениях
+	if err != nil {
+		logger.V(1).Info("Failed to update restore progress (this is normal)", "error", err)
+	}
+}
+
+// configureReplication - настройка репликации
+func (r *MariaDBRestoreReconciler) configureReplication(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) (*mariadbv1alpha1.ReplicationStatus, error) {
+	logger := log.FromContext(ctx)
+
+	// Получаем пароли
+	mariadbPassword, err := r.getMariaDBPassword(ctx, restore)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get MariaDB password: %w", err)
+	}
+
+	replicationPassword, err := r.getReplicationPassword(ctx, restore)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get replication password: %w", err)
+	}
+
+	// Формируем хост MariaDB
+	mariadbHost := fmt.Sprintf("%s.%s.svc.cluster.local",
+		restore.Spec.MariaDB.Name,
+		restore.Spec.MariaDB.Namespace)
+
+	// Создаем MariaDB клиент
+	mariadbConfig := &mariadb.Config{
+		Host:     mariadbHost,
+		Port:     3306,
+		User:     "root",
+		Password: mariadbPassword,
+	}
+
+	mariadbClient, err := mariadb.NewClient(mariadbConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create MariaDB client: %w", err)
+	}
+	defer mariadbClient.Close()
+
+	// Создаем replication manager
+	replMgr := mariadb.NewReplicationManager(mariadbClient)
+
+	// Формируем конфигурацию репликации
+	replConfig := &mariadb.ReplicationConfig{
+		MasterHost:     restore.Spec.Replication.Master.Host,
+		MasterPort:     int(restore.Spec.Replication.Master.Port),
+		MasterUser:     restore.Spec.Replication.Master.User,
+		MasterPassword: replicationPassword,
+		UseGTID:        restore.Spec.Replication.UseGTID,
+		SSL:            restore.Spec.Replication.Master.SSL,
+		SSLSkipVerify:  restore.Spec.Replication.Master.SSLSkipVerify,
+	}
+
+	// Если не GTID, используем binlog position
+	if !restore.Spec.Replication.UseGTID && restore.Spec.Replication.BinlogPosition != nil {
+		replConfig.BinlogFile = restore.Spec.Replication.BinlogPosition.File
+		replConfig.BinlogPosition = restore.Spec.Replication.BinlogPosition.Position
+	}
+
+	// Настраиваем репликацию
+	logger.Info("Configuring replication",
+		"masterHost", replConfig.MasterHost,
+		"masterPort", replConfig.MasterPort,
+		"useGTID", replConfig.UseGTID,
+		"ssl", replConfig.SSL)
+
+	if err := replMgr.ConfigureReplication(ctx, replConfig); err != nil {
+		return nil, fmt.Errorf("failed to configure replication: %w", err)
+	}
+
+	// Получаем статус репликации
+	status, err := replMgr.GetReplicationStatus(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get replication status: %w", err)
+	}
+
+	logger.Info("Replication status",
+		"ioRunning", status.SlaveIORunning,
+		"sqlRunning", status.SlaveSQLRunning,
+		"secondsBehindMaster", status.SecondsBehindMaster)
+
+	// Преобразуем в CRD статус
+	crdStatus := &mariadbv1alpha1.ReplicationStatus{
+		IORunning:           status.SlaveIORunning,
+		SQLRunning:          status.SlaveSQLRunning,
+		SecondsBehindMaster: status.SecondsBehindMaster,
+	}
+
+	if status.LastIOError != "" || status.LastSQLError != "" {
+		crdStatus.LastError = fmt.Sprintf("IO: %s, SQL: %s", status.LastIOError, status.LastSQLError)
+	}
+
+	return crdStatus, nil
+}
+
+// getS3Credentials - получение S3 credentials из секрета
+func (r *MariaDBRestoreReconciler) getS3Credentials(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) (string, string, error) {
+	secret := &corev1.Secret{}
+	secretName := types.NamespacedName{
+		Name:      restore.Spec.S3.CredentialsSecret.Name,
+		Namespace: restore.Namespace,
+	}
+
+	if err := r.Get(ctx, secretName, secret); err != nil {
+		return "", "", fmt.Errorf("failed to get S3 credentials secret: %w", err)
+	}
+
+	accessKey := string(secret.Data["access-key-id"])
+	secretKey := string(secret.Data["secret-access-key"])
+
+	if accessKey == "" || secretKey == "" {
+		return "", "", fmt.Errorf("S3 credentials are empty in secret %s", secretName)
+	}
+
+	return accessKey, secretKey, nil
+}
+
+// getMariaDBPassword - получение пароля MariaDB из секрета
+func (r *MariaDBRestoreReconciler) getMariaDBPassword(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) (string, error) {
+	secret := &corev1.Secret{}
+	secretName := types.NamespacedName{
+		Name:      restore.Spec.MariaDB.RootPasswordSecret.Name,
+		Namespace: restore.Spec.MariaDB.Namespace,
+	}
+
+	if err := r.Get(ctx, secretName, secret); err != nil {
+		return "", fmt.Errorf("failed to get MariaDB password secret: %w", err)
+	}
+
+	password := string(secret.Data[restore.Spec.MariaDB.RootPasswordSecret.Key])
+	if password == "" {
+		return "", fmt.Errorf("MariaDB password is empty in secret %s", secretName)
+	}
+
+	return password, nil
+}
+
+// getReplicationPassword - получение пароля репликации из секрета
+func (r *MariaDBRestoreReconciler) getReplicationPassword(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) (string, error) {
+	if restore.Spec.Replication == nil {
+		return "", fmt.Errorf("replication config is nil")
+	}
+
+	secret := &corev1.Secret{}
+	secretName := types.NamespacedName{
+		Name:      restore.Spec.Replication.Master.PasswordSecret.Name,
+		Namespace: restore.Namespace,
+	}
+
+	if err := r.Get(ctx, secretName, secret); err != nil {
+		return "", fmt.Errorf("failed to get replication password secret: %w", err)
+	}
+
+	password := string(secret.Data[restore.Spec.Replication.Master.PasswordSecret.Key])
+	if password == "" {
+		return "", fmt.Errorf("replication password is empty in secret %s", secretName)
+	}
+
+	return password, nil
+}
+
+// cleanupPartialRestore - очистка частично восстановленной базы данных
+// Вызывается когда под перезапустился и файл бэкапа потерян
+func (r *MariaDBRestoreReconciler) cleanupPartialRestore(ctx context.Context, restore *mariadbv1alpha1.MariaDBRestore) error {
+	logger := log.FromContext(ctx)
+
+	// Получаем пароль MariaDB
+	password, err := r.getMariaDBPassword(ctx, restore)
+	if err != nil {
+		return fmt.Errorf("failed to get MariaDB password: %w", err)
+	}
+
+	// Формируем хост MariaDB
+	mariadbHost := fmt.Sprintf("%s.%s.svc.cluster.local",
+		restore.Spec.MariaDB.Name,
+		restore.Spec.MariaDB.Namespace)
+
+	// Создаем MariaDB клиент
+	mariadbConfig := &mariadb.Config{
+		Host:     mariadbHost,
+		Port:     3306,
+		User:     "root",
+		Password: password,
+	}
+
+	mariadbClient, err := mariadb.NewClient(mariadbConfig)
+	if err != nil {
+		return fmt.Errorf("failed to create MariaDB client: %w", err)
+	}
+	defer mariadbClient.Close()
+
+	// Проверяем доступность MariaDB
+	if err := mariadbClient.WaitForReady(ctx, 30*time.Second); err != nil {
+		return fmt.Errorf("MariaDB is not ready: %w", err)
+	}
+
+	logger.Info("Cleaning up partially restored database",
+		"database", restore.Spec.MariaDB.Database,
+		"host", mariadbHost)
+
+	// Удаляем базу данных (если существует)
+	if err := mariadbClient.DropDatabase(ctx, restore.Spec.MariaDB.Database); err != nil {
+		// Игнорируем ошибку если БД не существует
+		logger.Info("Failed to drop database (might not exist)", "error", err)
+	}
+
+	// Создаем чистую базу данных
+	if err := mariadbClient.CreateDatabase(ctx, restore.Spec.MariaDB.Database); err != nil {
+		return fmt.Errorf("failed to create clean database: %w", err)
+	}
+
+	logger.Info("Successfully cleaned up partial restore", "database", restore.Spec.MariaDB.Database)
+	return nil
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func (r *MariaDBRestoreReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// Инициализируем компоненты
+	r.backupDownloader = NewBackupDownloader(r)
+	r.databaseRestorer = NewDatabaseRestorer(r)
+	r.replicationConfigurator = NewReplicationConfigurator(r)
+	r.statusUpdater = NewStatusUpdater(r)
+
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&mariadbv1alpha1.MariaDBRestore{}).
+		Complete(r)
+}
