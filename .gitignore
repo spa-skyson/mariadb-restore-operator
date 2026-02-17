@@ -1,6 +1,7 @@
 # Binaries
 bin/
 operator/bin/
+operator/main
 
 # Go build
 *.exe
